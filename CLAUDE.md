@@ -36,3 +36,5 @@ Changing the output, Tests) — read only the section needed.
   Supabase function → Run workflow (it is NOT automatic).
 
 If something breaks (red check, failed run, no access): `docs/if-something-breaks.md` (open it first).
+
+Decisions and history (why things are the way they are; read only when asked why or before reversing a decision): `docs/HISTORY.md`.
