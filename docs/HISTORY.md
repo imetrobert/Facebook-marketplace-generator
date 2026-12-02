@@ -10,3 +10,6 @@ fbmarket.imetrobert.com (repo imetrobert/Facebook-marketplace-generator): photos
 - Hardened 2026-11-14: checks.yml runs npm test (Playwright) on pushes and weekly and refreshes docs/code-map.md; docs/common-edits.md recipes.
 - The Pages deploy can fail after a merge (artifact not found, seen 2026-11-27): run Actions, Deploy to GitHub Pages, Run workflow by hand. iOS needs the old Home Screen icon deleted and re-added to see a new icon.
 - The Edge Function deploys only by hand (Actions, Deploy Supabase function).
+
+## 2026-12-02: change-file robot
+- Fixes from free Claude now arrive as change files pasted into changes/ (guide: docs/CHANGE-FILES.md in aiwithrobert-root). .github/workflows/apply-changes.yml calls the shared robot, which runs this repo's checks and restarts its build/deploy workflows. Robert never hand-edits code on the iPhone.
