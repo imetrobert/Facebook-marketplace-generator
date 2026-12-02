@@ -1,0 +1,687 @@
+[js/app.js lines 1-686; generated piece, edit js/app.js itself]
+/**
+ * Application flow.
+ *
+ * Step 1  seller adds photos/video and an optional note
+ * Step 2  Gemini reports what it sees, asks for better angles, asks the
+ *         questions that actually move the price
+ * Step 3  the finished listing, field by field, each one tap-to-copy
+ */
+
+import { MEDIA, ADMINISTRATOR, INVITES, APP } from './config.js';
+import * as profileStore from './profile.js';
+import * as auth from './auth.js';
+import * as gemini from './gemini.js';
+import { prepareFiles } from './media.js';
+import { intakePrompt, intakeSchema, listingPrompt, listingSchema } from './prompts.js';
+
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  assets: [],
+  userNote: '',
+  intake: null,
+  answers: [],
+  listing: null,
+  addedSinceIntake: 0,
+  abort: null,
+  account: '',
+  /**
+   * This account's role for this app, from the project's app_access table.
+   * Only ever compared against 'app_admin'; null means an ordinary seller, and
+   * is what an unknown or unreachable answer is treated as.
+   */
+  role: null,
+  /** The signed-in seller's profile; every prompt and price is built from it. */
+  profile: profileStore.defaultProfile(),
+};
+
+/* ── Small helpers ────────────────────────────────────────────── */
+
+const money = (n) => profileStore.formatMoney(state.profile, n);
+
+function show(el, visible = true) {
+  if (el) el.hidden = !visible;
+}
+
+function setText(el, text) {
+  if (el) el.textContent = text ?? '';
+}
+
+let toastTimer;
+function toast(message) {
+  const el = $('toast');
+  setText(el, message);
+  show(el);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => show(el, false), 1800);
+}
+
+function showError(message) {
+  const el = $('app-error');
+  setText(el, message);
+  show(el, Boolean(message));
+  if (message) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function busy(on, message = 'Working…') {
+  setText($('busy-text'), message);
+  show($('busy'), on);
+}
+
+async function copyText(text, label = 'Copied') {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(label);
+  } catch {
+    // Clipboard API needs a secure context and can still be refused; a
+    // hidden textarea plus execCommand remains the reliable fallback.
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand?.('copy');
+    ta.remove();
+    toast(ok ? label : 'Copy failed — select the text manually');
+  }
+}
+
+function goToStep(n) {
+  for (const step of [1, 2, 3]) show($(`step-${step}`), step === n);
+  for (const li of $('steps').children) {
+    const value = Number(li.dataset.step);
+    li.classList.toggle('active', value === n);
+    li.classList.toggle('done', value < n);
+  }
+  showError('');
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+/* ── Step 1: media ────────────────────────────────────────────── */
+
+function renderThumbs() {
+  const wrap = $('thumbs');
+  wrap.replaceChildren();
+  show(wrap, state.assets.length > 0);
+
+  for (const asset of state.assets) {
+    const cell = document.createElement('div');
+    cell.className = 'thumb';
+
+    const img = document.createElement('img');
+    img.src = asset.previewUrl;
+    img.alt = asset.name;
+    img.loading = 'lazy';
+    cell.append(img);
+
+    if (asset.kind === 'video') {
+      const badge = document.createElement('span');
+      badge.className = 'thumb-badge';
+      badge.textContent = 'VIDEO';
+      cell.append(badge);
+    }
+
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'thumb-remove';
+    remove.textContent = '×';
+    remove.setAttribute('aria-label', `Remove ${asset.name}`);
+    remove.addEventListener('click', () => {
+      state.assets = state.assets.filter((a) => a.id !== asset.id);
+      renderThumbs();
+    });
+    cell.append(remove);
+
+    wrap.append(cell);
+  }
+
+  updateAnalyzeButton();
+}
+
+/**
+ * Analysing with an unusable profile produces a listing that tells buyers to
+ * collect from nowhere, so the button waits for both the photos and the
+ * profile rather than failing later.
+ */
+function updateAnalyzeButton() {
+  const missing = profileStore.missingFields(state.profile);
+  const quota = gemini.getQuota();
+  const spent = Boolean(quota && quota.remaining <= 0);
+  const button = $('analyze-btn');
+
+  button.disabled = state.assets.length === 0 || missing.length > 0 || spent;
+  if (spent) button.title = 'No runs left today.';
+  else button.title = missing.length ? `Finish your profile first: ${missing.join(', ')}.` : '';
+}
+
+async function handleFiles(fileList) {
+  if (!fileList?.length) return;
+  showError('');
+  const status = $('media-status');
+  const errorBox = $('media-errors');
+  show(errorBox, false);
+
+  const before = state.assets.length;
+
+  show(status);
+  const { assets, errors } = await prepareFiles(fileList, (msg) => setText(status, msg));
+  show(status, false);
+
+  const room = Math.max(0, MEDIA.maxImages - state.assets.length);
+  const accepted = assets.slice(0, room);
+  state.assets.push(...accepted);
+
+  if (assets.length > room) {
+    errors.push(`Only ${MEDIA.maxImages} images are sent to keep the request within Gemini's limits; ${assets.length - room} were left out.`);
+  }
+
+  if (errors.length) {
+    errorBox.replaceChildren(
+      ...errors.map((text) => Object.assign(document.createElement('li'), { textContent: text })),
+    );
+    show(errorBox);
+  }
+
+  state.addedSinceIntake += state.assets.length - before;
+  renderThumbs();
+
+  // Once intake has run, extra photos are the "better angles" round — tell the
+  // seller they landed rather than leaving the tap feeling like a no-op.
+  if (state.intake && state.addedSinceIntake > 0) {
+    const noun = state.addedSinceIntake === 1 ? 'photo' : 'photos';
+    setText($('added-count'), `${state.addedSinceIntake} ${noun} added — they will be used in the listing.`);
+    show($('added-count'));
+  }
+}
+
+/* ── Step 2: intake ───────────────────────────────────────────── */
+
+function renderIntake(intake) {
+  const { identification: id, conditionObserved, photoRequests, questions, preliminaryPrice } = intake;
+
+  const name = [id.brand, id.model].filter(Boolean).join(' ') || id.item;
+  setText($('intake-title'), name);
+  setText(
+    $('intake-summary'),
+    id.confidence < 0.55
+      ? `${id.summary} I am not fully certain what this is, so your answers below matter more than usual.`
+      : id.summary,
+  );
+
+  const observed = $('observed-list');
+  observed.replaceChildren(
+    ...(conditionObserved || []).map((text) => Object.assign(document.createElement('li'), { textContent: text })),
+  );
+  show($('intake-observed'), (conditionObserved || []).length > 0);
+
+  const photoList = $('photo-request-list');
+  photoList.replaceChildren(
+    ...(photoRequests || []).map((request) => {
+      const li = document.createElement('li');
+      li.append(Object.assign(document.createElement('strong'), { textContent: request.angle }));
+      li.append(Object.assign(document.createElement('span'), { className: 'why', textContent: request.why }));
+      return li;
+    }),
+  );
+  show($('intake-photos'), (photoRequests || []).length > 0);
+  state.addedSinceIntake = 0;
+  show($('added-count'), false);
+
+  renderQuestions(questions || []);
+
+  if (preliminaryPrice && Number.isFinite(preliminaryPrice.low)) {
+    setText(
+      $('prelim-price'),
+      `First estimate: ${money(preliminaryPrice.low)} to ${money(preliminaryPrice.high)}. ${preliminaryPrice.basis}`,
+    );
+    show($('prelim-price'));
+  } else {
+    show($('prelim-price'), false);
+  }
+}
+
+function renderQuestions(questions) {
+  const wrap = $('intake-questions');
+  wrap.replaceChildren();
+
+  for (const q of questions) {
+    const block = document.createElement('div');
+    block.className = 'question';
+    block.append(Object.assign(document.createElement('div'), { className: 'q', textContent: q.question }));
+    if (q.why) block.append(Object.assign(document.createElement('div'), { className: 'why', textContent: q.why }));
+
+    if (q.type === 'choice' && q.options?.length) {
+      const choices = document.createElement('div');
+      choices.className = 'choices';
+      // A hidden input keeps the selected value in one place for readAnswers.
+      const hidden = Object.assign(document.createElement('input'), { type: 'hidden' });
+      hidden.dataset.answer = q.question;
+      hidden.dataset.status = '';
+
+      // Free-text box revealed by the "Other" chip, for answers the model
+      // did not think to offer.
+      const other = document.createElement('input');
+      other.type = 'text';
+      other.className = 'other-input';
+      other.placeholder = q.placeholder || 'Type your answer';
+      other.hidden = true;
+      other.addEventListener('input', () => {
+        hidden.value = other.value.trim();
+      });
+
+      const select = (chip, kind, value) => {
+        const wasSelected = chip.classList.contains('selected');
+        for (const c of choices.querySelectorAll('.choice')) c.classList.remove('selected');
+        chip.classList.toggle('selected', !wasSelected);
+        other.hidden = wasSelected || kind !== 'other';
+        if (!other.hidden) other.focus();
+
+        if (wasSelected) {
+          hidden.value = '';
+          hidden.dataset.status = '';
+        } else if (kind === 'unknown') {
+          // No value, but the model is still told the seller was asked.
+          hidden.value = '';
+          hidden.dataset.status = 'unknown';
+        } else if (kind === 'other') {
+          hidden.value = other.value.trim();
+          hidden.dataset.status = 'answered';
+        } else {
+          hidden.value = value;
+          hidden.dataset.status = 'answered';
+        }
+      };
+
+      const addChip = (label, kind, value, className = 'choice') => {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = className;
+        chip.textContent = label;
+        chip.addEventListener('click', () => select(chip, kind, value));
+        choices.append(chip);
+        return chip;
+      };
+
+      for (const option of q.options) addChip(option, 'option', option);
+      // Always offered, whatever the model suggested: the seller may genuinely
+      // not know, or the real answer may not be on the list.
+      addChip('Unknown', 'unknown', '', 'choice choice-alt');
+      addChip('Other', 'other', '', 'choice choice-alt');
+
+      block.append(choices, other, hidden);
+    } else {
+      const input = document.createElement('input');
+      input.type = q.type === 'number' ? 'number' : 'text';
+      if (q.type === 'number') input.inputMode = 'decimal';
+      input.placeholder = q.placeholder || '';
+      input.dataset.answer = q.question;
+      block.append(input);
+    }
+    wrap.append(block);
+  }
+}
+
+/**
+ * Answers, including the ones the seller explicitly marked unknown — those
+ * carry no value but still matter, because the model should know it asked and
+ * was told nobody knows rather than assuming the question was skipped.
+ */
+function readAnswers() {
+  return Array.from($('intake-questions').querySelectorAll('[data-answer]'))
+    .map((el) => ({
+      question: el.dataset.answer,
+      answer: el.value.trim(),
+      unknown: el.dataset.status === 'unknown',
+    }))
+    .filter((a) => a.answer !== '' || a.unknown);
+}
+
+/* ── Step 3: listing output ───────────────────────────────────── */
+
+/**
+ * The description exactly as it should be pasted.
+ *
+ * The seller's primary language leads, because that is the listing. The
+ * heads-up line goes above it so a reader of the second language sees it
+ * without reaching the bottom first — but only when there is a summary to
+ * find, and only if the seller supplied a line to show.
+ */
+function listingDescription(listing) {
+  const notice = state.profile.voice.secondLanguageNotice.trim();
+  return listing.descriptionSecondary
+    ? [notice, listing.description, listing.descriptionSecondary].filter(Boolean).join('\n\n')
+    : listing.description;
+}
+
+function outField({ label, value, big = false, hint = '', copyValue }) {
+  const box = document.createElement('div');
+  box.className = 'out-field';
+
+  const head = document.createElement('div');
+  head.className = 'out-head';
+  head.append(Object.assign(document.createElement('span'), { className: 'out-label', textContent: label }));
+
+  const copy = document.createElement('button');
+  copy.type = 'button';
+  copy.className = 'btn btn-sm btn-secondary';
+  copy.textContent = 'Copy';
+  copy.addEventListener('click', () => copyText(copyValue ?? value, `${label} copied`));
+  head.append(copy);
+
+  const body = document.createElement('div');
+  body.className = `out-body${big ? ' big' : ''}`;
+  body.textContent = value;
+
+  box.append(head, body);
+  if (hint) box.append(Object.assign(document.createElement('div'), { className: 'out-hint', textContent: hint }));
+  return box;
+}
+
+function renderListing(listing) {
+  const out = $('listing-output');
+  out.replaceChildren();
+
+  /* Title, plus the alternatives as one-tap swaps. */
+  const titleField = outField({
+    label: 'Title',
+    value: listing.title,
+    big: true,
+    hint: `${listing.title.length}/100 characters. ${listing.titleRationale || ''}`.trim(),
+  });
+  for (const alt of listing.titleAlternatives || []) {
+    const row = document.createElement('div');
+    row.className = 'alt-title';
+    row.append(Object.assign(document.createElement('span'), { textContent: alt }));
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'btn btn-sm btn-ghost';
+    copy.textContent = 'Copy';
+    copy.addEventListener('click', () => copyText(alt, 'Alternative title copied'));
+    row.append(copy);
+    titleField.append(row);
+  }
+  out.append(titleField);
+
+  out.append(outField({ label: 'Price', value: money(listing.price), copyValue: String(Math.round(listing.price)) }));
+
+  /* Pricing strategy — read-only guidance, nothing to paste. */
+  const pricing = listing.pricing || {};
+  const strategy = document.createElement('div');
+  strategy.className = 'out-field';
+  const head = document.createElement('div');
+  head.className = 'out-head';
+  head.append(Object.assign(document.createElement('span'), { className: 'out-label', textContent: 'Pricing strategy' }));
+  strategy.append(head);
+
+  const grid = document.createElement('div');
+  grid.className = 'pricing-grid';
+  const cells = [
+    ['List at', money(pricing.listAt)],
+    ['Accept above', money(pricing.acceptAbove)],
+    ['Never below', money(pricing.walkAwayFloor)],
+    ['Local range', pricing.marketRange || '—'],
+  ];
+  if (Number.isFinite(pricing.repriceTo) && Number.isFinite(pricing.repriceAfterDays)) {
+    cells.push([`Drop after ${pricing.repriceAfterDays}d`, money(pricing.repriceTo)]);
+  }
+  for (const [k, v] of cells) {
+    const cell = document.createElement('div');
+    cell.className = 'price-cell';
+    cell.append(
+      Object.assign(document.createElement('div'), { className: 'k', textContent: k }),
+      Object.assign(document.createElement('div'), { className: 'v', textContent: v }),
+    );
+    grid.append(cell);
+  }
+  strategy.append(grid);
+  if (pricing.strategy) {
+    strategy.append(Object.assign(document.createElement('div'), { className: 'out-hint', textContent: pricing.strategy }));
+  }
+  out.append(strategy);
+
+  out.append(outField({ label: 'Category', value: listing.category }));
+  out.append(outField({ label: 'Condition', value: listing.condition }));
+  if (listing.brand) out.append(outField({ label: 'Brand', value: listing.brand }));
+
+  const description = listingDescription(listing);
+  out.append(outField({ label: 'Description', value: description }));
+
+  out.append(
+    outField({
+      label: 'Location',
+      value: `${state.profile.location.city} ${state.profile.location.postalCode}`,
+      hint: state.profile.logistics.pickupOnly
+        ? 'Pickup only. Marketplace asks for this as a city, not a full address.'
+        : 'Marketplace asks for this as a city, not a full address.',
+      copyValue: state.profile.location.postalCode,
+    }),
+  );
+
+  /* Tags */
+  if (listing.tags?.length) {
+    const box = document.createElement('div');
+    box.className = 'out-field';
+    const tagHead = document.createElement('div');
+    tagHead.className = 'out-head';
+    tagHead.append(Object.assign(document.createElement('span'), { className: 'out-label', textContent: 'Search tags' }));
+    const copyTags = document.createElement('button');
+    copyTags.type = 'button';
+    copyTags.className = 'btn btn-sm btn-secondary';
+    copyTags.textContent = 'Copy';
+    copyTags.addEventListener('click', () => copyText(listing.tags.join(', '), 'Tags copied'));
+    tagHead.append(copyTags);
+
+    const list = document.createElement('div');
+    list.className = 'tag-list';
+    for (const tag of listing.tags) {
+      list.append(Object.assign(document.createElement('span'), { className: 'tag', textContent: tag }));
+    }
+    box.append(tagHead, list);
+    out.append(box);
+  }
+
+  if (listing.photoOrder?.length) {
+    out.append(
+      outField({
+        label: 'Photo order',
+        value: listing.photoOrder.map((p, i) => `${i + 1}. ${p}`).join('\n'),
+        hint: 'The first photo does most of the work in the feed.',
+      }),
+    );
+  }
+
+  if (listing.warnings?.length) {
+    const warn = document.createElement('p');
+    warn.className = 'alert alert-warn';
+    warn.textContent = `Check before posting: ${listing.warnings.join(' ')}`;
+    out.append(warn);
+  }
+
+  if (listing.buyerFaq?.length) {
+    const box = document.createElement('div');
+    box.className = 'out-field';
+    const faqHead = document.createElement('div');
+    faqHead.className = 'out-head';
+    faqHead.append(Object.assign(document.createElement('span'), { className: 'out-label', textContent: 'Ready replies' }));
+    box.append(faqHead);
+    for (const item of listing.buyerFaq) {
+      const details = document.createElement('details');
+      details.className = 'faq';
+      details.append(Object.assign(document.createElement('summary'), { textContent: item.question }));
+      const answer = document.createElement('div');
+      answer.className = 'a';
+      answer.textContent = item.answer;
+      const copy = document.createElement('button');
+      copy.type = 'button';
+      copy.className = 'btn btn-sm btn-ghost';
+      copy.textContent = 'Copy reply';
+      copy.addEventListener('click', () => copyText(item.answer, 'Reply copied'));
+      answer.append(document.createElement('br'), copy);
+      details.append(answer);
+      box.append(details);
+    }
+    out.append(box);
+  }
+
+  /* Everything at once, for pasting into notes or a draft. */
+  const all = [
+    listing.title,
+    '',
+    `Price: ${money(listing.price)}`,
+    `Category: ${listing.category}`,
+    `Condition: ${listing.condition}`,
+    listing.brand ? `Brand: ${listing.brand}` : '',
+    `Location: ${state.profile.location.city} ${state.profile.location.postalCode}${state.profile.logistics.pickupOnly ? ' (pickup only)' : ''}`,
+    '',
+    description,
+    '',
+    listing.tags?.length ? `Tags: ${listing.tags.join(', ')}` : '',
+  ]
+    .filter((line) => line !== '')
+    .join('\n');
+
+  const copyAll = document.createElement('button');
+  copyAll.type = 'button';
+  copyAll.className = 'btn btn-primary';
+  copyAll.style.width = '100%';
+  copyAll.textContent = 'Copy the whole listing';
+  copyAll.addEventListener('click', () => copyText(all, 'Full listing copied'));
+  out.append(copyAll);
+}
+
+/* ── Guided paste ─────────────────────────────────────────────── */
+
+/**
+ * One field at a time, in the order Facebook's own create-listing form asks
+ * for them, so the seller works straight down the page rather than hunting.
+ *
+ * Copying advances immediately: on a phone you copy, switch to Facebook,
+ * paste, and come back — and the next field is already waiting.
+ */
+function buildGuidedSteps(listing) {
+  const steps = [];
+  const { location, logistics } = state.profile;
+
+  if (listing.photoOrder?.length) {
+    steps.push({
+      label: 'Add your photos',
+      hint: 'Up to 10. Upload in this order — the first one does most of the work in the feed.',
+      value: listing.photoOrder.slice(0, 10).map((shot, i) => `${i + 1}. ${shot}`).join('\n'),
+      copyable: false,
+    });
+  }
+
+  steps.push({
+    label: 'Title',
+    hint: `${listing.title.length} of 100 characters.`,
+    value: listing.title,
+  });
+
+  steps.push({
+    label: 'Price',
+    value: money(listing.price),
+    // Marketplace wants a bare number, not a formatted amount.
+    copyValue: String(Math.round(listing.price)),
+  });
+
+  steps.push({
+    label: 'Category',
+    hint: 'Pick this from the Category dropdown.',
+    value: listing.category,
+  });
+
+  steps.push({
+    label: 'Condition',
+    hint: 'Pick this from the Condition dropdown.',
+    value: listing.condition,
+  });
+
+  steps.push({ label: 'Description', value: listingDescription(listing) });
+
+  // Location is a search box, and it matches on the first part of a postal code
+  // rather than the whole thing — pasting "H4V 2L5" finds nothing.
+  const postalSearch = location.postalCode.trim().split(/\s+/)[0];
+  steps.push({
+    label: 'Location',
+    hint: `Type or paste ${postalSearch} and pick your area from the list.`,
+    value: `${location.city} ${location.postalCode}`,
+    copyValue: postalSearch,
+  });
+
+  if (listing.tags?.length) {
+    steps.push({
+      label: 'Tags',
+      hint: 'Optional, limit 20. They are how buyers find the listing.',
+      value: listing.tags.slice(0, 20).join(', '),
+    });
+  }
+
+  if (logistics.pickupOnly) {
+    steps.push({
+      label: 'Set the meetup preference',
+      hint: 'Further down the form, under Meetup preferences.',
+      value: 'Tick "Door pickup", and leave "Offer shipping" off.\n\nBuyers see this on the listing, so it saves being asked whether you ship.',
+      copyable: false,
+    });
+  }
+
+  return steps;
+}
+
+const guided = { steps: [], index: 0 };
+
+function renderGuidedStep() {
+  const { steps, index } = guided;
+  const finished = index >= steps.length;
+
+  show($('guided-done'), finished);
+  for (const id of ['guided-body', 'guided-actions']) show($(id), !finished);
+
+  setText($('guided-progress'), finished ? 'Done' : `${index + 1} of ${steps.length}`);
+  $('guided-bar-fill').style.width = `${Math.round((index / steps.length) * 100)}%`;
+  if (finished) return;
+
+  const step = steps[index];
+  // The counter already says which step this is, so the kicker earns its place
+  // by saying what to do with it instead.
+  setText($('guided-kicker'), step.copyable === false ? 'Do this in Facebook' : 'Paste into Facebook');
+  setText($('guided-label'), step.label);
+  setText($('guided-hint'), step.hint || '');
+  show($('guided-hint'), Boolean(step.hint));
+  setText($('guided-value'), step.value);
+
+  setText($('guided-copy-btn'), step.copyable === false ? 'Done, continue' : 'Copy and continue');
+  $('guided-back-btn').disabled = index === 0;
+}
+
+function guidedGo(to) {
+  guided.index = Math.max(0, Math.min(to, guided.steps.length));
+  renderGuidedStep();
+  $('guided').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function startGuided() {
+  guided.steps = buildGuidedSteps(state.listing);
+  guided.index = 0;
+  show($('listing-view'), false);
+  show($('guided'));
+  renderGuidedStep();
+}
+
+function exitGuided() {
+  show($('guided'), false);
+  show($('listing-view'));
+}
+
+function wireGuided() {
+  $('guided-start-btn').addEventListener('click', startGuided);
+  $('guided-exit-btn').addEventListener('click', exitGuided);
+  $('guided-back-btn').addEventListener('click', () => guidedGo(guided.index - 1));
+  $('guided-skip-btn').addEventListener('click', () => guidedGo(guided.index + 1));
+  $('guided-again-btn').addEventListener('click', () => guidedGo(0));
+  $('guided-finish-btn').addEventListener('click', () => {
+    exitGuided();
+    restart();
+  });

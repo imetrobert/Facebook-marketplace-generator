@@ -1,0 +1,682 @@
+[js/app.js lines 687-1367; generated piece, edit js/app.js itself]
+
+  $('guided-copy-btn').addEventListener('click', async () => {
+    const step = guided.steps[guided.index];
+    if (!step) return;
+    if (step.copyable !== false) {
+      await copyText(step.copyValue ?? step.value, `${step.label} copied`);
+    }
+    // Advance straight away rather than after a delay: the seller is usually
+    // switching to Facebook the instant they tap, and a timer would land them
+    // back on the field they already pasted.
+    guidedGo(guided.index + 1);
+  });
+}
+
+/* ── Gemini runs ──────────────────────────────────────────────── */
+
+async function runIntake() {
+  if (!state.assets.length) return;
+  state.userNote = $('user-note').value.trim();
+  state.abort = new AbortController();
+  busy(true, 'Looking at your photos…');
+  showError('');
+
+  try {
+    state.intake = await gemini.generate({
+      prompt: intakePrompt(state.userNote, state.profile),
+      assets: state.assets,
+      schema: intakeSchema,
+      temperature: 0.3,
+      signal: state.abort.signal,
+      onRetry: (msg) => busy(true, msg),
+    });
+    renderIntake(state.intake);
+    goToStep(2);
+  } catch (err) {
+    if (err.name !== 'AbortError') showError(err.message);
+  } finally {
+    busy(false);
+    state.abort = null;
+  }
+}
+
+async function runListing() {
+  state.answers = readAnswers();
+  state.abort = new AbortController();
+  busy(true, 'Writing your listing…');
+  showError('');
+
+  try {
+    state.listing = await gemini.generate({
+      prompt: listingPrompt({
+        userNote: state.userNote,
+        intake: state.intake,
+        answers: state.answers,
+        profile: state.profile,
+      }),
+      assets: state.assets,
+      schema: listingSchema,
+      temperature: 0.65,
+      signal: state.abort.signal,
+      onRetry: (msg) => busy(true, msg),
+    });
+    renderListing(state.listing);
+    goToStep(3);
+  } catch (err) {
+    if (err.name !== 'AbortError') showError(err.message);
+  } finally {
+    busy(false);
+    state.abort = null;
+  }
+}
+
+function restart() {
+  state.assets = [];
+  state.intake = null;
+  state.answers = [];
+  state.listing = null;
+  state.addedSinceIntake = 0;
+  $('user-note').value = '';
+  $('file-input').value = '';
+  show($('media-errors'), false);
+  renderThumbs();
+  goToStep(1);
+}
+
+/* ── Settings ─────────────────────────────────────────────────── */
+
+function settingsStatus(message, kind = 'alert-info') {
+  const el = $('settings-status');
+  el.className = `alert ${kind}`;
+  setText(el, message);
+  show(el, Boolean(message));
+}
+
+/**
+ * Put the day's remaining runs on screen.
+ *
+ * Shown in three places, because a cap the seller cannot see is just a mystery
+ * failure: a running count beside the Analyse button, the exact figures in
+ * Settings, and — once it is gone — a callout at the top of the app explaining
+ * why the buttons stopped working.
+ */
+function refreshQuotaState() {
+  setText($('admin-name'), ADMINISTRATOR);
+  setText($('admin-name-settings'), ADMINISTRATOR);
+  setText($('admin-name-model'), ADMINISTRATOR);
+
+  const quota = gemini.getQuota();
+  const note = $('quota-note');
+  const spent = quota && quota.remaining <= 0;
+
+  if (!quota) {
+    // Nothing known yet, so promise nothing. The buttons stay usable: the
+    // function is the authority on the cap and will say so if it is reached.
+    show(note, false);
+    show($('quota-spent'), false);
+    setText($('settings-quota'), '—');
+  } else {
+    setText(note, `${quota.remaining} of ${quota.limit} runs left today`);
+    note.classList.toggle('quota-low', quota.remaining <= 3);
+    show(note);
+
+    setText($('settings-quota'), `${quota.remaining} of ${quota.limit}`);
+    setText($('quota-spent-limit'), String(quota.limit));
+    show($('quota-spent'), spent);
+  }
+
+  for (const id of ['generate-btn', 'regenerate-btn']) {
+    const button = $(id);
+    button.disabled = Boolean(spent);
+    button.title = spent ? 'No runs left today.' : '';
+  }
+  updateAnalyzeButton();
+}
+
+/**
+ * Fill the model dropdown from whatever the project's key can reach. Failures
+ * are silent: automatic selection still works, so a dropdown that could not
+ * populate is not worth an error message.
+ */
+async function populateModels({ refresh = false } = {}) {
+  const select = $('model-select');
+  const chosen = gemini.getModelOverride();
+
+  // A member sees which model is in use and cannot change it. The choice
+  // belongs to the app, not to the device they happen to be holding.
+  setText($('model-in-use'), chosen || 'Best available');
+
+  let models = [];
+  try {
+    models = await gemini.availableModels({ refresh });
+  } catch {
+    return;
+  }
+
+  select.replaceChildren(
+    Object.assign(document.createElement('option'), {
+      value: '',
+      textContent: models.length ? `Best available (${models[0].id})` : 'Best available (recommended)',
+    }),
+    ...models.map((m) =>
+      Object.assign(document.createElement('option'), {
+        value: m.id,
+        textContent: m.stable ? m.id : `${m.id} (preview)`,
+      }),
+    ),
+  );
+  // A previously chosen model may have been retired since it was picked.
+  select.value = models.some((m) => m.id === chosen) ? chosen : '';
+}
+
+function openSettings() {
+  // The top bar hides the address on narrow screens, so show it here.
+  setText($('settings-account'), state.account ? `Signed in as ${state.account}` : '');
+  show($('settings-account'), Boolean(state.account));
+  settingsStatus('');
+  refreshQuotaState();
+  $('settings-dialog').showModal();
+  populateModels();
+}
+
+/* ── Profile ──────────────────────────────────────────────────── */
+
+/** Every profile field paired with the input that edits it. */
+const PROFILE_FIELDS = [
+  ['pf-city', 'location', 'city'],
+  ['pf-postal', 'location', 'postalCode'],
+  ['pf-market', 'location', 'market'],
+  ['pf-country', 'location', 'country'],
+  ['pf-currency', 'money', 'currency'],
+  ['pf-payment', 'money', 'payment'],
+  ['pf-logistics-notes', 'logistics', 'notes'],
+  ['pf-smoking', 'household', 'smoking'],
+  ['pf-pets', 'household', 'pets'],
+  ['pf-tone', 'voice', 'tone'],
+  ['pf-primary-language', 'voice', 'primaryLanguage'],
+  ['pf-language', 'voice', 'secondLanguage'],
+  ['pf-notice', 'voice', 'secondLanguageNotice'],
+];
+
+function fillSelect(id, options) {
+  $(id).replaceChildren(
+    ...options.map((value) => Object.assign(document.createElement('option'), { value, textContent: value })),
+  );
+}
+
+function profileStatus(message, kind = 'alert-info') {
+  const el = $('profile-status');
+  el.className = `alert ${kind}`;
+  setText(el, message);
+  show(el, Boolean(message));
+}
+
+function renderProfile(profile) {
+  for (const [id, section, key] of PROFILE_FIELDS) $(id).value = profile[section][key];
+  $('pf-pickup-only').checked = profile.logistics.pickupOnly;
+  $('pf-emojis').checked = profile.voice.allowEmojis;
+  $('pf-standing').value = profile.standingInstructions;
+  $('pf-first-name').value = profile.firstName;
+  // The heads-up line is meaningless without a second language.
+  show($('pf-notice-field'), Boolean(profile.voice.secondLanguage.trim()));
+  flagLanguageClash();
+}
+
+/**
+ * Warn while typing when the second language repeats the primary one, rather
+ * than only on save: the two fields sit next to each other, so the answer is
+ * right there.
+ */
+function flagLanguageClash() {
+  const clash = profileStore.languagesCollide(readProfileForm());
+  show($('pf-language-clash'), clash);
+  return clash;
+}
+
+function readProfileForm() {
+  const draft = profileStore.defaultProfile();
+  for (const [id, section, key] of PROFILE_FIELDS) draft[section][key] = $(id).value.trim();
+  draft.logistics.pickupOnly = $('pf-pickup-only').checked;
+  draft.voice.allowEmojis = $('pf-emojis').checked;
+  draft.standingInstructions = $('pf-standing').value.trim();
+  draft.firstName = $('pf-first-name').value.trim();
+  draft.money.currency = draft.money.currency.toUpperCase();
+  return draft;
+}
+
+function openProfile() {
+  fillSelect('pf-smoking', profileStore.HOUSEHOLD_OPTIONS.smoking);
+  fillSelect('pf-pets', profileStore.HOUSEHOLD_OPTIONS.pets);
+  fillSelect('pf-tone', profileStore.TONES);
+  fillSelect('pf-primary-language', profileStore.PRIMARY_LANGUAGES);
+  renderProfile(state.profile);
+  profileStatus('');
+  $('profile-dialog').showModal();
+}
+
+function wireProfile() {
+  $('profile-btn').addEventListener('click', openProfile);
+  $('profile-prompt-btn').addEventListener('click', openProfile);
+
+  // Offer the right heads-up line as soon as a language we know is typed.
+  $('pf-language').addEventListener('input', () => {
+    const language = $('pf-language').value.trim();
+    show($('pf-notice-field'), Boolean(language));
+    const suggested = profileStore.noticeFor(language);
+    const current = $('pf-notice').value.trim();
+    const wasSuggested = !current || Boolean(profileStore.noticeFor(state.profile.voice.secondLanguage));
+    if (suggested && wasSuggested && current !== suggested) $('pf-notice').value = suggested;
+    if (!language) $('pf-notice').value = '';
+    flagLanguageClash();
+  });
+
+  $('pf-primary-language').addEventListener('change', flagLanguageClash);
+
+  $('profile-save-btn').addEventListener('click', async (event) => {
+    // The button submits a method="dialog" form, which closes the dialog. Cancel
+    // that up front: after the first await the event is no longer cancelable, so
+    // a failed save would close anyway and look like it worked. The dialog is
+    // then closed explicitly, only once the save has actually landed.
+    event.preventDefault();
+
+    const draft = readProfileForm();
+    const missing = profileStore.missingFields(draft);
+    if (missing.length) {
+      profileStatus(`Still needed: ${missing.join(', ')}.`, 'alert-error');
+      return;
+    }
+    if (flagLanguageClash()) {
+      profileStatus(
+        `Your second language is ${draft.voice.primaryLanguage}, which the listing is already `
+          + 'written in. Clear it, or choose a different one.',
+        'alert-error',
+      );
+      return;
+    }
+
+    profileStatus('Saving…');
+    const { profile, synced, error } = await profileStore.saveProfile(draft, state.account);
+    state.profile = profile;
+    refreshProfileState();
+
+    if (synced) {
+      $('profile-dialog').close();
+      toast('Profile saved');
+      return;
+    }
+    profileStatus(
+      `Saved on this device, but not to your account${error ? `: ${error}` : ''}. `
+        + 'It will not follow you to another device until this succeeds.',
+      'alert-warn',
+    );
+  });
+
+  $('profile-reset-btn').addEventListener('click', () => {
+    // Fills the form only — nothing is stored until Save, which is what the
+    // message promises.
+    renderProfile(profileStore.defaultProfile());
+    profileStatus('Reset to the built-in defaults. Save to keep them.', 'alert-ok');
+  });
+}
+
+/** Nudge a new user to fill in a profile before their first listing. */
+function refreshProfileState() {
+  const missing = profileStore.missingFields(state.profile);
+  show($('profile-prompt'), missing.length > 0);
+  if (missing.length) {
+    setText($('profile-missing'), `Still needed: ${missing.join(', ')}.`);
+  }
+  renderGreeting();
+  updateAnalyzeButton();
+}
+
+/**
+ * Say hello, if we have been told what to call them.
+ *
+ * Nothing stands in for a missing name — no "Hello there", no first half of an
+ * email address. A greeting that guesses is worse than no greeting, and the
+ * name is optional precisely so it can be absent.
+ */
+function renderGreeting() {
+  const name = (state.profile.firstName || '').trim();
+  setText($('greeting'), name ? `Hello ${name}` : '');
+  show($('greeting'), Boolean(name));
+}
+
+/**
+ * Shown once per account, to someone whose profile cannot produce a listing
+ * yet. The inline prompt stays afterwards, so dismissing this loses nothing.
+ */
+function maybeWelcome() {
+  if (!profileStore.missingFields(state.profile).length) return;
+  const seenKey = `fbmg.welcomed:${state.account}`;
+  if (localStorage.getItem(seenKey)) return;
+  localStorage.setItem(seenKey, '1');
+  $('welcome-dialog').showModal();
+}
+
+function wireWelcome() {
+  $('welcome-open-btn').addEventListener('click', () => {
+    // The dialog closes itself on submit; open the profile once it has.
+    setTimeout(openProfile, 0);
+  });
+}
+
+/* ── Settings ─────────────────────────────────────────────────── */
+
+function wireSettings() {
+  $('settings-btn').addEventListener('click', openSettings);
+
+  $('save-settings-btn').addEventListener('click', async () => {
+    // Nothing to save for a member: the only setting in here is the owner's.
+    if (state.role !== 'app_admin') return toast('Settings saved');
+    try {
+      await gemini.setModelChoice($('model-select').value);
+      toast('Saved — every seller uses this model now');
+    } catch (err) {
+      settingsStatus(`Could not save the model for everyone: ${err.message}`, 'alert-error');
+    }
+  });
+
+  $('check-connection-btn').addEventListener('click', async () => {
+    settingsStatus('Checking…');
+    try {
+      const models = await gemini.checkConnection();
+      await populateModels({ refresh: true });
+      // Discovery does not spend a run, but it does come back with the current
+      // figures, so the count on screen refreshes for free.
+      refreshQuotaState();
+      settingsStatus(`Connected. Using ${models[0].id}.`, 'alert-ok');
+    } catch (err) {
+      settingsStatus(err.message, 'alert-error');
+    }
+  });
+
+  $('refresh-models-btn').addEventListener('click', async () => {
+    settingsStatus('Checking which models are available…');
+    try {
+      await populateModels({ refresh: true });
+      const models = await gemini.availableModels();
+      settingsStatus(`${models.length} models available. Best: ${models[0].id}.`, 'alert-ok');
+    } catch (err) {
+      settingsStatus(err.message, 'alert-error');
+    }
+  });
+}
+
+/* ── Wiring ───────────────────────────────────────────────────── */
+
+function wireApp() {
+  const input = $('file-input');
+  const zone = $('dropzone');
+
+  zone.addEventListener('click', () => input.click());
+  zone.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      input.click();
+    }
+  });
+  for (const type of ['dragenter', 'dragover']) {
+    zone.addEventListener(type, (event) => {
+      event.preventDefault();
+      zone.classList.add('dragover');
+    });
+  }
+  for (const type of ['dragleave', 'drop']) {
+    zone.addEventListener(type, (event) => {
+      event.preventDefault();
+      zone.classList.remove('dragover');
+    });
+  }
+  zone.addEventListener('drop', (event) => handleFiles(event.dataTransfer?.files));
+
+  input.addEventListener('change', async () => {
+    await handleFiles(input.files);
+    // Reset so picking the same file twice still fires a change event.
+    input.value = '';
+  });
+
+  $('analyze-btn').addEventListener('click', runIntake);
+  $('back-to-1').addEventListener('click', () => goToStep(1));
+  $('generate-btn').addEventListener('click', runListing);
+  $('skip-questions-btn').addEventListener('click', () => {
+    const wrap = $('intake-questions');
+    for (const el of wrap.querySelectorAll('[data-answer]')) {
+      el.value = '';
+      // Clear "unknown" too — skipping means answering nothing at all.
+      if (el.dataset.status !== undefined) el.dataset.status = '';
+    }
+    for (const chip of wrap.querySelectorAll('.choice.selected')) chip.classList.remove('selected');
+    for (const other of wrap.querySelectorAll('.other-input')) {
+      other.value = '';
+      other.hidden = true;
+    }
+    runListing();
+  });
+
+  // The single change listener above handles these too; the added-photo
+  // counter is updated inside handleFiles once intake has run.
+  $('add-more-btn').addEventListener('click', () => input.click());
+
+  $('regenerate-btn').addEventListener('click', runListing);
+  $('restart-btn').addEventListener('click', restart);
+  $('cancel-btn').addEventListener('click', () => state.abort?.abort());
+}
+
+/* ── Boot ─────────────────────────────────────────────────────── */
+
+async function enterApp(user) {
+  // Checked here rather than at each call site, so no path into the app can
+  // skip it. The same answer carries the role, so the door and the toolbox are
+  // decided by one question rather than two.
+  if (auth.isEnabled() && user) {
+    const { access, role } = await readSession();
+    if (!access) return refuseAccess(user);
+    state.role = role;
+  } else {
+    // No sign-in gate configured means someone is running this site for
+    // themselves, so the owner's tools are theirs.
+    state.role = 'app_admin';
+  }
+  applyRole();
+
+  show($('auth-view'), false);
+  show($('app-view'));
+  // Profile and Settings only mean anything once there is an account behind
+  // them, so the bar arrives with the app rather than before it.
+  show($('topbar'));
+  show($('signout-btn'), auth.isEnabled());
+  state.account = user?.email || '';
+  // Profiles are per account, so a shared browser never mixes two sellers.
+  state.profile = await profileStore.loadProfile(state.account);
+  refreshProfileState();
+  maybeWelcome();
+  if (state.account) {
+    setText($('user-chip'), state.account);
+    show($('user-chip'));
+  }
+  goToStep(1);
+  refreshQuotaState();
+  // Ask what is left today. Failing is not fatal — the count simply stays
+  // hidden and the function refuses the run itself if there is nothing left.
+  gemini.refreshQuota().catch(() => {});
+  // And which model the owner has chosen for everyone. Also not fatal: the
+  // last known choice stands, and failing that, automatic selection does.
+  gemini.loadModelChoice().catch(() => {});
+}
+
+/**
+ * Whether this account is allowed into this particular app, and as what.
+ *
+ * Answered by the Supabase project's shared access list rather than by anything
+ * shipped in this repository, so granting or revoking someone — or promoting
+ * them — takes effect the next time they load the page. No commit, no deploy.
+ *
+ * Fails closed. If the project cannot be reached the answer is "no": the same
+ * grant is enforced by row level security on the seller's data, so letting
+ * someone in on a network error would only show them an app that cannot load
+ * or save anything.
+ */
+async function readSession() {
+  try {
+    return await auth.appSession(APP.id);
+  } catch {
+    return { access: false, role: null };
+  }
+}
+
+/**
+ * Show the owner's tools to the owner only.
+ *
+ * Making an invite link is administration, not selling. A seller cannot act on
+ * it — the hash has to be committed to js/config.js and pushed, sign-ups have
+ * to be switched on in Supabase, and the new account still needs a grant — so
+ * leaving it on screen was never a way in, only a confusing offer.
+ *
+ * Hiding is the safe default: an unknown role is treated as a member, which is
+ * what an unreachable project or a database that has not run session.sql yet
+ * both look like.
+ */
+function applyRole() {
+  const admin = state.role === 'app_admin';
+  show($('invite-tool'), admin);
+  // The model is one decision about the whole app. The owner makes it; everyone
+  // else is shown what it was.
+  show($('model-field'), admin);
+  show($('model-readonly'), !admin);
+  show($('refresh-models-btn'), admin);
+  // A member has nothing in here to save. Close is how everyone leaves, so
+  // removing Save costs them nothing.
+  show($('save-settings-btn'), admin);
+}
+
+/** Turn away an account that belongs to a different app on the same project. */
+async function refuseAccess(user) {
+  await auth.signOut();
+  showSignIn(
+    `${user?.email || 'That account'} does not have access to the Marketplace Listing Creator. `
+      + `Ask ${ADMINISTRATOR} to add it.`,
+  );
+}
+
+function showSignIn(message) {
+  show($('app-view'), false);
+  show($('topbar'), false);
+  show($('auth-view'));
+  showAuthPane('signin');
+  if (message) authError(message);
+}
+
+/** SHA-256 hex, used to keep the invite code itself out of the repository. */
+async function sha256Hex(text) {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+const AUTH_PANES = {
+  signin: {
+    form: 'signin-form',
+    title: 'Marketplace Listing Creator',
+    intro: 'Enter your Facebook Marketplace Listing Creator username and password.',
+  },
+  signup: {
+    form: 'signup-form',
+    title: 'Create your account',
+    intro: 'You have been invited. Pick a username and password to get started.',
+  },
+  reset: {
+    form: 'reset-form',
+    title: 'Reset your password',
+    intro: 'We will email you a link to choose a new one.',
+  },
+  newpass: {
+    form: 'newpass-form',
+    title: 'Choose a new password',
+    intro: 'Almost done. Pick a password you will remember.',
+  },
+};
+
+function showAuthPane(name) {
+  for (const [key, pane] of Object.entries(AUTH_PANES)) show($(pane.form), key === name);
+  setText($('auth-title'), AUTH_PANES[name].title);
+  setText($('auth-intro'), AUTH_PANES[name].intro);
+  show($('auth-error'), false);
+  show($('auth-note'), false);
+}
+
+function authError(message) {
+  setText($('auth-error'), message);
+  show($('auth-error'), Boolean(message));
+  show($('auth-note'), false);
+}
+
+function authNote(message) {
+  setText($('auth-note'), message);
+  show($('auth-note'), Boolean(message));
+  show($('auth-error'), false);
+}
+
+/**
+ * An invite link carries #invite=CODE. The code is checked against a hash so
+ * the repository never holds anything that lets a reader in — though the real
+ * control is Supabase's own sign-up switch, since this check runs in a browser
+ * the visitor owns.
+ */
+async function inviteFromUrl() {
+  const match = window.location.hash.match(/(?:^#|&)invite=([^&]+)/);
+  if (!match) return false;
+  const code = decodeURIComponent(match[1]);
+  history.replaceState(null, '', window.location.pathname + window.location.search);
+  if (!INVITES.codeHash) return false;
+  try {
+    return (await sha256Hex(code)) === INVITES.codeHash.trim().toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function wireAuth() {
+  $('signin-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    authError('');
+    try {
+      const user = await auth.signIn($('signin-email').value, $('signin-password').value);
+      await enterApp(user);
+    } catch (err) {
+      authError(err.message);
+    }
+  });
+
+  $('signup-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    authError('');
+    const password = $('signup-password').value;
+    if (password !== $('signup-confirm').value) return authError('Those two passwords do not match.');
+    if (password.length < 8) return authError('Use at least 8 characters.');
+
+    try {
+      const { user, signedIn } = await auth.signUp($('signup-email').value, password);
+      if (signedIn) return enterApp(user);
+      // Supabase kept the account back for email confirmation.
+      showAuthPane('signin');
+      authNote('Account created. Check your email for a confirmation link, then sign in.');
+    } catch (err) {
+      authError(err.message);
+    }
+  });
+
+  $('reset-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    authError('');
+    try {
+      await auth.requestPasswordReset($('reset-email').value);
+      showAuthPane('signin');
+      // Deliberately the same message whether or not the address exists, so
+      // this cannot be used to find out who has an account.
+      authNote('If that address has an account, a reset link is on its way. It expires in an hour.');
+    } catch (err) {
+      authError(err.message);
+    }
+  });
