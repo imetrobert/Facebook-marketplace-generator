@@ -1,0 +1,113 @@
+[js/app.js lines 1368-1479; generated piece, edit js/app.js itself]
+
+  $('newpass-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    authError('');
+    const password = $('newpass-password').value;
+    if (password !== $('newpass-confirm').value) return authError('Those two passwords do not match.');
+    if (password.length < 8) return authError('Use at least 8 characters.');
+
+    try {
+      const user = await auth.updatePassword(password);
+      await enterApp(user);
+      toast('Password updated');
+    } catch (err) {
+      authError(err.message);
+    }
+  });
+
+  $('forgot-btn').addEventListener('click', () => {
+    $('reset-email').value = $('signin-email').value;
+    showAuthPane('reset');
+  });
+  $('reset-cancel-btn').addEventListener('click', () => showAuthPane('signin'));
+  $('signup-cancel-btn').addEventListener('click', () => showAuthPane('signin'));
+
+  wireInviteTool();
+  wireSignOut();
+}
+
+function wireInviteTool() {
+  $('invite-make-btn').addEventListener('click', async () => {
+    const code = $('invite-code').value.trim();
+    if (!code) return;
+    $('invite-hash').value = await sha256Hex(code);
+    $('invite-link').value =
+      `${window.location.origin}${window.location.pathname}#invite=${encodeURIComponent(code)}`;
+    show($('invite-out'));
+  });
+  $('invite-copy-btn').addEventListener('click', () =>
+    copyText($('invite-link').value, 'Invite link copied'));
+}
+
+function wireSignOut() {
+  $('signout-btn').addEventListener('click', async () => {
+    await auth.signOut();
+
+    // Sign out is reached from inside Settings, and its button cannot close a
+    // method="dialog" form on its own, so the sign-in page appeared behind a
+    // dialog that was still open.
+    for (const id of ['settings-dialog', 'profile-dialog', 'welcome-dialog']) {
+      const dialog = $(id);
+      if (dialog.open) dialog.close();
+    }
+
+    // Whoever signs in next must not inherit the last person's work. The
+    // profile is reloaded per account, but the listing and photos live in
+    // memory and on screen until something clears them.
+    restart();
+    state.account = '';
+    state.profile = profileStore.defaultProfile();
+    setText($('user-chip'), '');
+    show($('user-chip'), false);
+
+    showSignIn('');
+  });
+}
+
+async function boot() {
+  wireSettings();
+  wireProfile();
+  wireWelcome();
+  wireGuided();
+  wireApp();
+  wireAuth();
+
+  // Every reply from the function carries the day's figures, so the count on
+  // screen follows the runs the seller actually spends without polling.
+  gemini.onQuotaChange(refreshQuotaState);
+
+  const { enabled, user, error } = await auth.init((changedUser) => {
+    // Fired when a refresh fails and the session is dropped. Only react while
+    // the app is showing, so a background expiry does not fight the UI.
+    if (!changedUser && !$('app-view').hidden) showSignIn('Your session expired. Sign in again.');
+  });
+
+  if (!enabled) {
+    await enterApp(null);
+    if (error) showError(error);
+    return;
+  }
+
+  // A reset email lands back here with tokens in the URL fragment.
+  const redirect = await auth.consumeRedirect();
+
+  if (redirect?.type === 'recovery') {
+    // Signed in, but only far enough to set a password — not into the app,
+    // which would leave the old password working and the reset half done.
+    show($('app-view'), false);
+    show($('topbar'), false);
+    show($('auth-view'));
+    showAuthPane('newpass');
+    return;
+  }
+
+  const signedIn = redirect?.user ?? user;
+  if (signedIn) return enterApp(signedIn);
+
+  showSignIn('');
+  // An invite link opens straight into account creation.
+  if (await inviteFromUrl()) showAuthPane('signup');
+}
+
+boot();
