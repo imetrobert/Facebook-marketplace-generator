@@ -7,10 +7,10 @@ Rebuilt automatically on every push (workflow "Chunks for free Claude").
 
 ## js/app.js (51 KB, 1479 lines)
 
-- part 1: lines 1-686 https://raw.githubusercontent.com/imetrobert/facebook-marketplace-generator/main/docs/chunks/js__app.js.part1.txt
+- part 1: lines 1-686 https://raw.githubusercontent.com/imetrobert/Facebook-marketplace-generator/main/docs/chunks/js__app.js.part1.txt
   money, show, setText, toast, showError, busy, copyText, goToStep, renderThumbs, updateAnalyzeButton, handleFiles, renderIntake, renderQuestions, select, addChip, readAnswers, listingDescription, outField, renderListing, buildGuidedSteps, renderGuidedStep, guidedGo, startGuided, exitGuided, wireGuided
-- part 2: lines 687-1367 https://raw.githubusercontent.com/imetrobert/facebook-marketplace-generator/main/docs/chunks/js__app.js.part2.txt
+- part 2: lines 687-1367 https://raw.githubusercontent.com/imetrobert/Facebook-marketplace-generator/main/docs/chunks/js__app.js.part2.txt
   runIntake, runListing, restart, settingsStatus, refreshQuotaState, populateModels, openSettings, fillSelect, profileStatus, renderProfile, flagLanguageClash, readProfileForm, openProfile, wireProfile, refreshProfileState, renderGreeting, name, maybeWelcome, wireWelcome, wireSettings, wireApp, enterApp, readSession, applyRole, refuseAccess, showSignIn, sha256Hex, showAuthPane, authError, authNote (+2 more)
-- part 3: lines 1368-1479 https://raw.githubusercontent.com/imetrobert/facebook-marketplace-generator/main/docs/chunks/js__app.js.part3.txt
+- part 3: lines 1368-1479 https://raw.githubusercontent.com/imetrobert/Facebook-marketplace-generator/main/docs/chunks/js__app.js.part3.txt
   wireInviteTool, wireSignOut, boot
 
