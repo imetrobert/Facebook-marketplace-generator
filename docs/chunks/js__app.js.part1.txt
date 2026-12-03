@@ -1,4 +1,4 @@
-[js/app.js lines 1-686; generated piece, edit js/app.js itself]
+[js/app.js lines 1-686; generated piece: copy FIND text from here; the change file names js/app.js]
 /**
  * Application flow.
  *

@@ -1,4 +1,4 @@
-[js/app.js lines 687-1367; generated piece, edit js/app.js itself]
+[js/app.js lines 687-1367; generated piece: copy FIND text from here; the change file names js/app.js]
 
   $('guided-copy-btn').addEventListener('click', async () => {
     const step = guided.steps[guided.index];
