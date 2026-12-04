@@ -18,3 +18,5 @@ fbmarket.imetrobert.com (repo imetrobert/Facebook-marketplace-generator): photos
 - 2026-12-04: supabase/settings.sql and profiles.sql now end with explicit Data API grants (authenticated as the policies allow, service_role all), so a fresh install works after Supabase's Oct 30 change. The live tables already work; nothing to run.
 - 2026-12-04: Pages deploy tries a second time after 30 s when GitHub cannot see the uploaded site yet ("No artifacts named github-pages", seen twice in the marketplace repo).
 - 2026-12-04: (clash test, part 2: written directly while the robot was running).
+- 2026-12-04: change-file robot test run after its check was made stricter (no site change).
+- 2026-12-04: robot clash test (a second commit changed this file while the robot ran; it re-applied on the newest version).
