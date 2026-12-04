@@ -63,3 +63,7 @@ on conflict (app, key) do nothing;
 -- What the owner has chosen, if anything:
 --   select value from public.app_settings
 --   where app = 'fb-marketplace' and key = 'model';
+
+-- Data API grants (Supabase stopped granting these to new tables on 2026-10-30; harmless to re-run).
+grant select, insert, update on public.app_settings to authenticated;
+grant all on public.app_settings to service_role;

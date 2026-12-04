@@ -69,3 +69,7 @@ create policy "profiles delete policy" on public.profiles
 -- Quick check that isolation works. Signed out, this must return zero rows
 -- even though the table has data:
 --   select count(*) from public.profiles;
+
+-- Data API grants (Supabase stopped granting these to new tables on 2026-10-30; harmless to re-run).
+grant select, insert, update, delete on public.profiles to authenticated;
+grant all on public.profiles to service_role;
