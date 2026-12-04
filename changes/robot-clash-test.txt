@@ -1,0 +1,3 @@
+@@@ APPEND: docs/HISTORY.md
+- 2026-12-04: robot clash test (a second commit changed this file while the robot ran; it re-applied on the newest version).
+@@@ END
