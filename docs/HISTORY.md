@@ -16,3 +16,4 @@ fbmarket.imetrobert.com (repo imetrobert/Facebook-marketplace-generator): photos
 - 2026-12-03: new .github/workflows/red-log.yml: when any workflow here fails, the shared robot in aiwithrobert-root writes its error lines to docs/LAST-RED-RUN.md (free Claude reads that instead of Robert copying logs). Change files may use REPLACE ALL IN (same text in many files).
 - 2026-12-04: change-file robot now runs the full npm test (Playwright, about 2 minutes) before keeping a change, as CLAUDE.md requires for js/ edits.
 - 2026-12-04: supabase/settings.sql and profiles.sql now end with explicit Data API grants (authenticated as the policies allow, service_role all), so a fresh install works after Supabase's Oct 30 change. The live tables already work; nothing to run.
+- 2026-12-04: Pages deploy tries a second time after 30 s when GitHub cannot see the uploaded site yet ("No artifacts named github-pages", seen twice in the marketplace repo).
