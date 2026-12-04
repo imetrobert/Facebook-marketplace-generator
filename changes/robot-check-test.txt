@@ -1,0 +1,3 @@
+@@@ APPEND: docs/HISTORY.md
+- 2026-12-04: change-file robot test run after its check was made stricter (no site change).
+@@@ END
