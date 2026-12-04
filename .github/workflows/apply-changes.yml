@@ -16,6 +16,6 @@ jobs:
   apply:
     uses: imetrobert/aiwithrobert-root/.github/workflows/apply-changes-reusable.yml@main
     with:
-      setup: ""
-      check: "for f in js/*.js; do node --check $f || exit 1; done"
+      setup: "npm ci --silent --no-audit --no-fund && npx playwright install --with-deps chromium"
+      check: "for f in js/*.js; do node --check $f || exit 1; done && npm test"
       dispatch: "checks.yml pages.yml chunks.yml"
