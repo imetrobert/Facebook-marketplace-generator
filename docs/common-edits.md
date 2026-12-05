@@ -6,7 +6,17 @@ Function changes (`supabase/functions/generate/`) are NOT automatic: Actions →
 ## Change how listings are written (title, description, pricing method)
 Edit `js/prompts.js`: `listingPrompt()` (wording and rules), `listingSchema` (response fields), `intakePrompt()` / `intakeSchema`
 (the questions asked after the photos), `FB_CATEGORIES` / `FB_CONDITIONS` (must match Facebook's own values, keep them in English).
-Open `docs/code-map.md` for line numbers. Run `npm test` (flow, questions and guided tests read the prompts).
+Open `docs/code-map.md` for line numbers. The tests check some exact sentences of the prompts, so to reword a
+sentence use ONE replace-everywhere block over the code and the tests (tested 2026-12-05):
+```
+@@@ REPLACE ALL IN: js/prompts.js, tests/*.mjs
+@@@ FIND
+did not answer any of the questions
+@@@ REPLACE
+answered none of the questions
+@@@ END
+```
+New rules or fields: a normal FIND/REPLACE in `js/prompts.js`; the robot runs `npm test` and refuses the change if a test breaks.
 
 ## Change a seller's location, tone, payment, languages
 No code: in the app, Profile. Defaults for a brand-new account are `DEFAULT_PROFILE` in `js/profile.js`.

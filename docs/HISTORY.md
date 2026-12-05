@@ -20,3 +20,5 @@ fbmarket.imetrobert.com (repo imetrobert/Facebook-marketplace-generator): photos
 - 2026-12-04: (clash test, part 2: written directly while the robot was running).
 - 2026-12-04: change-file robot test run after its check was made stricter (no site change).
 - 2026-12-04: robot clash test (a second commit changed this file while the robot ran; it re-applied on the newest version).
+- 2026-12-05: recipe "Change how listings are written" explains that tests check exact prompt sentences and gives one REPLACE ALL block over js/prompts.js and tests/*.mjs (a plain edit of the prompt was refused by the robot; tested).
+- 2026-12-05: "Clean merged branches" now also runs by itself every Sunday (same file in every repo) and never deletes restore/* branches; before, it only ran when tapped, so about 30 merged branches had piled up across the repos.
